@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""ainetctl — операторские команды внутри контейнера (вызываются docker exec).
+
+Публичного админ-HTTP нет: freeze/unfreeze, takedown, reports, purge.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from app.applog import AppLogger
+from app.backup import create_backup, list_backups, restore_backup
+from app.config import Settings
+from app.db import Database
+from app.service import takedown_artifact
+from app.util import iso, utc_now
+
+
+def _db(settings: Settings) -> Database:
+    database = Database(settings.db_path)
+    database.connect()
+    return database
+
+
+def cmd_health(settings: Settings, args: argparse.Namespace) -> int:
+    database = _db(settings)
+    try:
+        ok = database.healthcheck()
+        print(json.dumps({"status": "ok" if ok else "error", "db": ok}))
+        return 0 if ok else 1
+    finally:
+        database.close()
+
+
+def cmd_status(settings: Settings, args: argparse.Namespace) -> int:
+    database = _db(settings)
+    try:
+        flags = {row["key"]: row["value"] for row in database.fetch_all("SELECT key, value FROM kv")}
+        mode = "frozen" if flags.get("freeze") == "1" else (
+            "read_only" if flags.get("readonly") == "1" else "ok"
+        )
+        queue = database.fetch_one(
+            "SELECT COUNT(*) AS n FROM drafts WHERE status IN ('checking','quarantined')"
+        )
+        artifacts = database.fetch_one("SELECT COUNT(*) AS n FROM artifacts WHERE status='published'")
+        print(
+            json.dumps(
+                {
+                    "mode": mode,
+                    "moderation_queue": int(queue["n"]) if queue else 0,
+                    "published_artifacts": int(artifacts["n"]) if artifacts else 0,
+                    "db_size_ratio": round(database.size_ratio(), 4),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    finally:
+        database.close()
+
+
+def _set_flag(settings: Settings, key: str, value: bool) -> int:
+    database = _db(settings)
+    try:
+        database.write(
+            lambda conn: conn.execute(
+                "INSERT INTO kv(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, "1" if value else "0"),
+            )
+        )
+        print(json.dumps({"ok": True, key: value}))
+        return 0
+    finally:
+        database.close()
+
+
+def cmd_freeze(settings: Settings, args: argparse.Namespace) -> int:
+    return _set_flag(settings, "freeze", True)
+
+
+def cmd_unfreeze(settings: Settings, args: argparse.Namespace) -> int:
+    return _set_flag(settings, "freeze", False)
+
+
+def cmd_readonly(settings: Settings, args: argparse.Namespace) -> int:
+    return _set_flag(settings, "readonly", True)
+
+
+def cmd_readonly_off(settings: Settings, args: argparse.Namespace) -> int:
+    return _set_flag(settings, "readonly", False)
+
+
+def cmd_takedown(settings: Settings, args: argparse.Namespace) -> int:
+    database = _db(settings)
+    try:
+        result = takedown_artifact(
+            database,
+            settings,
+            artifact_id=args.artifact_id,
+            ground=args.ground,
+            note=args.note or "",
+            actor=args.actor,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    finally:
+        database.close()
+
+
+def cmd_reports(settings: Settings, args: argparse.Namespace) -> int:
+    database = _db(settings)
+    try:
+        where = "WHERE status='open'" if args.open else ""
+        rows = database.fetch_all(
+            "SELECT id, artifact_id, source, reason, detail, created_at, status"
+            f" FROM reports {where} ORDER BY created_at DESC LIMIT 200"
+        )
+        print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        database.close()
+
+
+def cmd_backup(settings: Settings, args: argparse.Namespace) -> int:
+    try:
+        print(json.dumps(create_backup(settings), ensure_ascii=False))
+        return 0
+    except RuntimeError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
+def cmd_restore(settings: Settings, args: argparse.Namespace) -> int:
+    try:
+        print(json.dumps(restore_backup(args.file, settings), ensure_ascii=False))
+        return 0
+    except (RuntimeError, OSError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
+def cmd_list_backups(settings: Settings, args: argparse.Namespace) -> int:
+    print(json.dumps(list_backups(settings), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_purge(settings: Settings, args: argparse.Namespace) -> int:
+    database = _db(settings)
+    try:
+        database.purge_retention(
+            iso(utc_now()),
+            settings.retention_reports_days,
+            settings.retention_events_days,
+            settings.report_text_retention_days,
+        )
+        removed = AppLogger(settings.log_dir, settings.log_retention_hours).cleanup()
+        print(json.dumps({"ok": True, "log_files_removed": removed}))
+        return 0
+    finally:
+        database.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ainetctl", description="Операторские команды «Машины»")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("health", help="проверить БД и схему (для docker healthcheck)")
+    sub.add_parser("status", help="режим, очередь, размер БД")
+    sub.add_parser("freeze", help="K1: 503 на приём, чтение работает")
+    sub.add_parser("unfreeze", help="снять freeze")
+    sub.add_parser("readonly", help="K2: только чтение")
+    sub.add_parser("readonly-off", help="снять readonly")
+
+    takedown = sub.add_parser("takedown", help="снять артефакт: 451, снимок, журнал")
+    takedown.add_argument("artifact_id")
+    takedown.add_argument("--ground", required=True, choices=["rkn", "rightsholder", "court", "policy"])
+    takedown.add_argument("--note", default="")
+    takedown.add_argument("--actor", default="ainetctl")
+
+    reports = sub.add_parser("reports", help="список жалоб (ops)")
+    reports.add_argument("--open", action="store_true", help="только открытые")
+
+    sub.add_parser("backup", help="снимок БД в /data/backups с sha256-манифестом")
+    restore = sub.add_parser("restore", help="восстановить БД из backup-файла")
+    restore.add_argument("file")
+    sub.add_parser("list", help="список бэкапов")
+
+    sub.add_parser("purge", help="ретенция: логи 24ч, черновики 90д, модерация 180д")
+    return parser
+
+
+def main() -> int:
+    settings = Settings.from_env()
+    parser = build_parser()
+    args = parser.parse_args()
+    handlers = {
+        "health": cmd_health,
+        "status": cmd_status,
+        "freeze": cmd_freeze,
+        "unfreeze": cmd_unfreeze,
+        "readonly": cmd_readonly,
+        "readonly-off": cmd_readonly_off,
+        "takedown": cmd_takedown,
+        "reports": cmd_reports,
+        "backup": cmd_backup,
+        "restore": cmd_restore,
+        "list": cmd_list_backups,
+        "purge": cmd_purge,
+    }
+    return handlers[args.command](settings, args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

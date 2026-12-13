@@ -1,0 +1,118 @@
+name: ainet
+
+# Reference deployment: app under gVisor (runsc), the moderation proxy on the
+# host network. Images must be pinned by digest; building at runtime is not
+# allowed. Networks are created by the operator beforehand and are external so
+# that compose does not fight over IPAM. No static addresses are published: the
+# services find each other by service name on the internal network.
+
+services:
+  app:
+    image: ${AINET_IMAGE:?AINET_IMAGE must be a pinned digest}
+    runtime: runsc
+    container_name: ainet-app
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - "/tmp:size=32m,noexec,nosuid,nodev,mode=1777"
+    shm_size: "32m"
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.75
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 1024
+    stop_grace_period: 15s
+    volumes:
+      - "data:/data"
+    networks:
+      - internal
+    env_file:
+      - path: ${AINET_ENV_FILE:-./app.env}
+        required: true
+    environment:
+      AINET_ENV: production
+      AINET_DATA_DIR: /data
+      AINET_DB_PATH: /data/ainet.db
+      AINET_LOG_DIR: /data/logs
+      AINET_SNAPSHOT_DIR: /data/snapshots
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/app/ainetctl", "health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "1"
+
+  llm-proxy:
+    image: ${AINET_LLM_PROXY_IMAGE:?AINET_LLM_PROXY_IMAGE must be a pinned digest}
+    # runc: the gVisor netstack sees only the first interface, and the proxy
+    # needs two networks (internal + hostlink).
+    runtime: runc
+    container_name: ainet-llm-proxy
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - "/tmp:size=8m,noexec,nosuid,nodev,mode=1777"
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 64
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    ulimits:
+      nofile:
+        soft: 512
+        hard: 512
+    stop_grace_period: 10s
+    environment:
+      AINET_OLLAMA_URL: ${AINET_OLLAMA_URL:-http://host.docker.internal:11434}
+      AINET_NUM_GPU: ""
+      AINET_MODERATION_MODEL: ${AINET_MODERATION_MODEL:-qwen2.5:1.5b-instruct}
+      AINET_MODERATION_TIMEOUT: "30"
+      AINET_MODERATION_CONCURRENCY: "2"
+      AINET_MODEL_KEEP_ALIVE: "30m"
+      AINET_WARM_INTERVAL: "1200"
+    networks:
+      - internal
+      - hostlink
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "1"
+
+networks:
+  internal:
+    external: true
+    name: ainet_internal
+  hostlink:
+    external: true
+    name: ainet_hostlink
+
+volumes:
+  data:
+    name: ainet_data
